@@ -585,7 +585,7 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     let root = fs::canonicalize(&rootfs)?;
     let rootfs = root.to_str().unwrap();
 
-    let envd = if init {
+    let mut envd = if init {
         crate::envd::Envd::prepare_if_requested(&spec)?
     } else {
         None
@@ -749,9 +749,12 @@ fn do_init_child(cwfd: RawFd) -> Result<()> {
     }
 
     // Drop remaining capabilities
-    if oci_process.capabilities().is_some() {
-        let c = oci_process.capabilities().as_ref().unwrap();
-        capabilities::drop_privileges(cfd_log, c)?;
+    if let Some(c) = oci_process.capabilities().as_ref() {
+        let retained = match envd.as_mut() {
+            Some(envd) => envd.prepare_oom_score_adj(c)?,
+            None => None,
+        };
+        capabilities::drop_privileges(cfd_log, c, retained)?;
     }
 
     let default_vec = Vec::new();

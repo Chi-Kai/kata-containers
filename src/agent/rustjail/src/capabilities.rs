@@ -72,19 +72,22 @@ pub fn restrict_bounding_set(cfd_log: RawFd, caps: &LinuxCapabilities) -> Result
     Ok(())
 }
 
-pub fn drop_privileges(cfd_log: RawFd, caps: &LinuxCapabilities) -> Result<()> {
+pub fn drop_privileges(
+    cfd_log: RawFd,
+    caps: &LinuxCapabilities,
+    extra_permitted: Option<Capability>,
+) -> Result<()> {
     caps::set(
         None,
         CapSet::Effective,
         &to_capshashset(cfd_log, caps.effective()),
     )
     .map_err(|e| anyhow!(e.to_string()))?;
-    caps::set(
-        None,
-        CapSet::Permitted,
-        &to_capshashset(cfd_log, caps.permitted()),
-    )
-    .map_err(|e| anyhow!(e.to_string()))?;
+    let mut permitted = to_capshashset(cfd_log, caps.permitted());
+    if let Some(capability) = extra_permitted {
+        permitted.insert(capability);
+    }
+    caps::set(None, CapSet::Permitted, &permitted).map_err(|e| anyhow!(e.to_string()))?;
     caps::set(
         None,
         CapSet::Inheritable,

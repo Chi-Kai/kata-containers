@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+use caps::{CapSet, Capability};
 use kata_types::annotations::KATA_ANNO_CFG_RUNTIME_ENVD;
 use nix::{
     errno::Errno,
@@ -23,11 +24,17 @@ use nix::{
     sys::stat::{fstat, Mode, SFlag},
     unistd::{dup2_stderr, dup2_stdin, dup2_stdout, execveat, fork, ForkResult},
 };
+use oci_spec::runtime::{Capability as OciCapability, LinuxCapabilities};
 
 use serde::Deserialize;
 
 const ENVD_EXTENSION_PATH: &str = "/run/kata-extensions/kata-envd/bin/kata-envd";
 const ENVD_GUEST_PATH: &str = "/usr/libexec/kata-containers/kata-envd";
+const OOM_SCORE_ADJ_PATH: &str = "/proc/self/oom_score_adj";
+
+// envd writes 100 before exec. Lowering an inherited score above 100 requires
+// CAP_SYS_RESOURCE, which must not survive into envd or the workload unless requested.
+const ENVD_COMMAND_OOM_SCORE_ADJ: i32 = 100;
 
 /// Configuration for a sandbox's envd process.
 #[derive(Deserialize)]
@@ -56,6 +63,15 @@ impl EnvdAnnotation {
 pub(crate) struct Envd {
     binary_fd: OwnedFd,
     args: Vec<String>,
+    oom_capability: OomCapability,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum OomCapability {
+    #[default]
+    Unchanged,
+    Effective,
+    EffectiveAndPermitted,
 }
 
 impl Envd {
@@ -74,6 +90,7 @@ impl Envd {
         Ok(Some(Self {
             binary_fd,
             args: config.args,
+            oom_capability: OomCapability::Unchanged,
         }))
     }
 
@@ -96,9 +113,73 @@ impl Envd {
         Ok(binary_fd)
     }
 
+    pub(crate) fn prepare_oom_score_adj(
+        &mut self,
+        capabilities: &LinuxCapabilities,
+    ) -> Result<Option<Capability>> {
+        if read_oom_score_adj()? <= ENVD_COMMAND_OOM_SCORE_ADJ {
+            return Ok(None);
+        }
+        let resource = OciCapability::SysResource;
+        if capabilities
+            .effective()
+            .as_ref()
+            .is_some_and(|set| set.contains(&resource))
+        {
+            return Ok(None);
+        }
+        if capabilities
+            .permitted()
+            .as_ref()
+            .is_some_and(|set| set.contains(&resource))
+        {
+            self.oom_capability = OomCapability::Effective;
+            return Ok(None);
+        }
+
+        // The trusted init helper retains only the permitted bit until fork. Neither
+        // the workload's effective, bounding nor ambient set is expanded.
+        self.oom_capability = OomCapability::EffectiveAndPermitted;
+        Ok(Some(Capability::CAP_SYS_RESOURCE))
+    }
+
+    fn release_oom_capability(&self) -> Result<()> {
+        if self.oom_capability == OomCapability::EffectiveAndPermitted {
+            caps::drop(None, CapSet::Permitted, Capability::CAP_SYS_RESOURCE)
+                .map_err(|error| anyhow::anyhow!("restore permitted capabilities: {error}"))?;
+        }
+        Ok(())
+    }
+
+    fn clamp_oom_score_adj(&self) -> Result<()> {
+        if self.oom_capability != OomCapability::Unchanged {
+            caps::raise(None, CapSet::Effective, Capability::CAP_SYS_RESOURCE)
+                .map_err(|error| anyhow::anyhow!("enable envd OOM adjustment: {error}"))?;
+        }
+        let result = if read_oom_score_adj()? > ENVD_COMMAND_OOM_SCORE_ADJ {
+            std::fs::write(OOM_SCORE_ADJ_PATH, ENVD_COMMAND_OOM_SCORE_ADJ.to_string())
+                .context("adjust envd OOM score")
+        } else {
+            Ok(())
+        };
+        if self.oom_capability != OomCapability::Unchanged {
+            caps::drop(None, CapSet::Effective, Capability::CAP_SYS_RESOURCE)
+                .map_err(|error| anyhow::anyhow!("restore effective capabilities: {error}"))?;
+        }
+        self.release_oom_capability()?;
+        result
+    }
+
     /// Fork from the single-threaded init helper after container setup.
     pub(crate) fn start(self) {
-        match unsafe { fork() } {
+        let result = unsafe { fork() };
+        if !matches!(&result, Ok(ForkResult::Child)) {
+            if let Err(error) = self.release_oom_capability() {
+                eprintln!("container init cannot restore capabilities: {error:#}");
+                unsafe { libc::_exit(127) }
+            }
+        }
+        match result {
             Ok(ForkResult::Parent { .. }) => (),
             Err(err) => eprintln!("envd fork failed: {}", err),
             Ok(ForkResult::Child) => {
@@ -106,7 +187,10 @@ impl Envd {
                 let error_output = fcntl(std::io::stderr(), FcntlArg::F_DUPFD_CLOEXEC(3))
                     .ok()
                     .map(|fd| unsafe { File::from_raw_fd(fd) });
-                let error = self.exec().unwrap_err();
+                let error = match self.clamp_oom_score_adj() {
+                    Ok(()) => self.exec().unwrap_err(),
+                    Err(error) => error,
+                };
                 if let Some(mut output) = error_output {
                     let _ = writeln!(output, "envd start failed: {error:#}");
                 }
@@ -145,6 +229,14 @@ impl Envd {
     }
 }
 
+fn read_oom_score_adj() -> Result<i32> {
+    std::fs::read_to_string(OOM_SCORE_ADJ_PATH)
+        .context("read OOM score")?
+        .trim()
+        .parse()
+        .context("parse OOM score")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +249,7 @@ mod tests {
         Envd {
             binary_fd: open(path, OFlag::O_PATH | OFlag::O_CLOEXEC, Mode::empty()).unwrap(),
             args,
+            oom_capability: OomCapability::Unchanged,
         }
     }
 
@@ -413,6 +506,175 @@ mod tests {
                 let mut byte = [0];
                 assert_eq!(File::from(stdout).read(&mut byte).unwrap(), 0);
                 assert_eq!(File::from(stderr).read(&mut byte).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn adjusts_real_oom_scores_without_granting_workload_capabilities() {
+        if !caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_RESOURCE).unwrap() {
+            eprintln!("requires CAP_SYS_RESOURCE; run the isolated OOM test in a privileged guest");
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "envd::tests::oom_score_process",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "launched in an isolated process by the OOM capability test"]
+    fn oom_score_process() {
+        use nix::{
+            sys::{
+                signal::{kill, Signal},
+                wait::{waitpid, WaitStatus},
+            },
+            unistd::Pid,
+        };
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        assert!(caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_RESOURCE).unwrap());
+        for inherited in [-997, 0, 100, 999, 1000] {
+            for (permitted, effective) in [(false, false), (true, false), (true, true)] {
+                match unsafe { fork() }.unwrap() {
+                    ForkResult::Child => {
+                        {
+                            fs::write(OOM_SCORE_ADJ_PATH, inherited.to_string()).unwrap();
+                            let dir = tempfile::tempdir().unwrap();
+                            let status = dir.path().join("capabilities");
+                            let output = dir.path().join("output");
+                            let mut capabilities: LinuxCapabilities = serde_json::from_str(
+                            r#"{"bounding":[],"effective":[],"permitted":[],"inheritable":[],"ambient":[]}"#,
+                        ).unwrap();
+                            if permitted {
+                                capabilities.set_permitted(Some(
+                                    std::iter::once(OciCapability::SysResource).collect(),
+                                ));
+                                capabilities.set_bounding(Some(
+                                    std::iter::once(OciCapability::SysResource).collect(),
+                                ));
+                            }
+                            if effective {
+                                capabilities.set_effective(Some(
+                                    std::iter::once(OciCapability::SysResource).collect(),
+                                ));
+                            }
+                            let args = vec![
+                            "-c".into(),
+                            "echo 100 > /proc/$$/oom_score_adj && grep '^Cap' /proc/$$/status > \"$1\" && exec /bin/echo hello > \"$2\"".into(),
+                            "envd-oom-test".into(),
+                            status.to_str().unwrap().into(),
+                            output.to_str().unwrap().into(),
+                        ];
+                            let mut envd = test_envd(Path::new("/bin/sh"), args);
+                            let retained = envd.prepare_oom_score_adj(&capabilities).unwrap();
+                            crate::capabilities::restrict_bounding_set(2, &capabilities).unwrap();
+                            crate::capabilities::drop_privileges(2, &capabilities, retained)
+                                .unwrap();
+                            assert_eq!(
+                                caps::has_cap(
+                                    None,
+                                    CapSet::Effective,
+                                    Capability::CAP_SYS_RESOURCE
+                                )
+                                .unwrap(),
+                                effective
+                            );
+                            envd.start();
+                            let children = fs::read_to_string(format!(
+                                "/proc/self/task/{}/children",
+                                nix::unistd::gettid()
+                            ))
+                            .unwrap();
+                            defer! {
+                                for pid in children.split_whitespace().map(|pid| Pid::from_raw(pid.parse().unwrap())) {
+                                    match kill(pid, Signal::SIGKILL) {
+                                        Ok(()) | Err(Errno::ESRCH) => (),
+                                        Err(error) => panic!("kill test child {}: {}", pid, error),
+                                    }
+                                    waitpid(pid, None).unwrap();
+                                }
+                            }
+                            assert_eq!(read_oom_score_adj().unwrap(), inherited);
+                            if inherited > ENVD_COMMAND_OOM_SCORE_ADJ && !permitted {
+                                let error = fs::write(OOM_SCORE_ADJ_PATH, "100").unwrap_err();
+                                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                            }
+                            assert_eq!(
+                                caps::has_cap(
+                                    None,
+                                    CapSet::Effective,
+                                    Capability::CAP_SYS_RESOURCE
+                                )
+                                .unwrap(),
+                                effective
+                            );
+                            assert_eq!(
+                                caps::has_cap(
+                                    None,
+                                    CapSet::Permitted,
+                                    Capability::CAP_SYS_RESOURCE
+                                )
+                                .unwrap(),
+                                permitted
+                            );
+                            assert_eq!(
+                                caps::has_cap(None, CapSet::Bounding, Capability::CAP_SYS_RESOURCE)
+                                    .unwrap(),
+                                permitted
+                            );
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while fs::read_to_string(&output).ok().as_deref() != Some("hello\n")
+                                && Instant::now() < deadline
+                            {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            assert_eq!(
+                                fs::read_to_string(&output).unwrap(),
+                                "hello\n",
+                                "score={inherited}, permitted={permitted}, effective={effective}"
+                            );
+                            if !permitted {
+                                let status = fs::read_to_string(&status).unwrap();
+                                for line in status.lines().filter(|line| {
+                                    line.starts_with("CapPrm:") || line.starts_with("CapEff:")
+                                }) {
+                                    let bits = u64::from_str_radix(
+                                        line.split_once(':').unwrap().1.trim(),
+                                        16,
+                                    )
+                                    .unwrap();
+                                    assert_eq!(
+                                        bits & (1 << Capability::CAP_SYS_RESOURCE as u8),
+                                        0,
+                                        "{line}"
+                                    );
+                                }
+                            }
+                        }
+                        unsafe { libc::_exit(0) }
+                    }
+                    ForkResult::Parent { child } => assert_eq!(
+                        waitpid(child, None).unwrap(),
+                        WaitStatus::Exited(child, 0),
+                        "score={inherited}, permitted={permitted}, effective={effective}"
+                    ),
+                }
             }
         }
     }

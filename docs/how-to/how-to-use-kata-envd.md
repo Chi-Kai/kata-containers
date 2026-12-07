@@ -78,3 +78,8 @@ additional fork, `execveat`, and envd's subsequent system calls. A policy that
 kills the init process on fork can prevent the workload from starting. Agent
 policies must allow `io.katacontainers.config.runtime.experimental_envd` in the
 create request for an opted-in container.
+
+envd starts with `oom_score_adj` no greater than 100 so its commands can write 100
+without `CAP_SYS_RESOURCE`. Kata applies this adjustment before executing envd;
+neither envd nor the workload gains capabilities beyond its OCI configuration.
+The workload keeps its original `oom_score_adj`.
