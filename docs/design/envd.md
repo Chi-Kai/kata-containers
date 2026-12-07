@@ -41,15 +41,25 @@ The agent opens envd in the guest before switching to the workload's root
 filesystem. The file descriptor remains valid after the switch, so envd can
 run in the workload's context without a bind mount.
 
-The container init forks a child to run envd from that descriptor. The parent
-keeps its PID and executes the workload without waiting for envd.
+The container init forks an envd-only supervisor, then executes the original
+workload entrypoint without changing its PID, session, signal handling, or exit
+status. In a private PID namespace the workload remains PID 1.
+
+The supervisor registers as a child subreaper and forks the original envd from
+the saved executable descriptor. It reaps envd's orphaned descendants, including
+commands that double-fork or outlive envd, without adopting unrelated workload
+children. Both the supervisor and envd use `/dev/null` for standard streams and
+release the saved workload-stderr and executable descriptors when no longer
+needed, so they do not keep workload output pipes open.
 
 ## Lifecycle
 
-Recreating an opted-in container starts a new envd instance. In a private PID
-namespace, the kernel terminates envd when PID 1 exits. In a shared PID
-namespace, container teardown cleans up remaining processes through the
-existing cgroup cleanup.
+Recreating an opted-in container starts a new envd instance. The envd-only
+supervisor remains alive until container teardown, even after envd and all its
+descendants exit; it does not forward signals or restart envd. In a private PID
+namespace, the kernel terminates the supervisor and envd's remaining descendants
+when the workload PID 1 exits. In a shared PID namespace, container teardown
+cleans up remaining processes through the existing cgroup cleanup.
 
 The caller configures connectivity, checks readiness, and handles recovery if
 envd exits. Kata starts envd with the container and leaves independent restarts

@@ -188,7 +188,7 @@ impl Envd {
                     .ok()
                     .map(|fd| unsafe { File::from_raw_fd(fd) });
                 let error = match self.clamp_oom_score_adj() {
-                    Ok(()) => self.exec().unwrap_err(),
+                    Ok(()) => crate::reaper::run(move || self.exec(), error_output),
                     Err(error) => error,
                 };
                 if let Some(mut output) = error_output {
@@ -358,24 +358,138 @@ mod tests {
 
     #[test]
     fn child_exec_failure_exits_without_returning() {
-        use nix::sys::wait::{waitpid, WaitStatus};
+        use nix::{
+            sys::{
+                signal::{kill, killpg, Signal},
+                wait::{waitpid, WaitPidFlag, WaitStatus},
+            },
+            unistd::Pid,
+        };
+        use std::{
+            os::unix::process::CommandExt,
+            process::Command,
+            thread,
+            time::{Duration, Instant},
+        };
+
+        // Re-exec this one test before changing stderr or creating the supervisor.
+        // The caller's harness never changes its signal state or waits all children.
+        if std::env::var_os("KATA_ENVD_EXEC_FAILURE_SUBPROCESS").is_none() {
+            let fixture = concat!(
+                module_path!(),
+                "::child_exec_failure_exits_without_returning"
+            );
+            let fixture = fixture.split_once("::").unwrap().1;
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", fixture, "--nocapture"])
+                .env("KATA_ENVD_EXEC_FAILURE_SUBPROCESS", "1")
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut child = scopeguard::guard(child, |mut child| {
+                match killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL) {
+                    Ok(()) | Err(Errno::ESRCH) => (),
+                    Err(error) => panic!("cannot clean up envd exec-failure test: {}", error),
+                }
+                child.wait().expect("reap exec-failure subprocess");
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        status.success(),
+                        "envd exec-failure subprocess failed: {}",
+                        status
+                    );
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "envd exec-failure subprocess timed out"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("invalid-elf");
         fs::write(&file, "invalid executable").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
         let envd = test_envd(&file, vec![]);
-
-        match unsafe { fork() }.unwrap() {
-            ForkResult::Child => {
-                envd.start();
-                let exited = matches!(waitpid(None, None), Ok(WaitStatus::Exited(_, 127)));
-                unsafe { libc::_exit(if exited { 0 } else { 1 }) }
+        let (error_read, error_write) =
+            nix::unistd::pipe2(OFlag::O_CLOEXEC | OFlag::O_NONBLOCK).unwrap();
+        dup2_stderr(&error_write).unwrap();
+        drop(error_write);
+        envd.start();
+        // Only this isolated process redirects stderr; restore diagnostics without
+        // leaving an extra saved workload descriptor inherited by the supervisor.
+        dup2_stderr(std::io::stdout()).unwrap();
+        let children = fs::read_to_string("/proc/thread-self/children").unwrap();
+        let children: Vec<i32> = children
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        assert_eq!(children.len(), 1, "envd did not create its supervisor");
+        let supervisor = Pid::from_raw(children[0]);
+        let _cleanup = scopeguard::guard(supervisor, |supervisor| {
+            match kill(supervisor, Signal::SIGKILL) {
+                Ok(()) | Err(Errno::ESRCH) => (),
+                Err(error) => panic!("cannot kill envd supervisor: {}", error),
             }
-            ForkResult::Parent { child } => {
-                assert_eq!(waitpid(child, None).unwrap(), WaitStatus::Exited(child, 0));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match waitpid(supervisor, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::StillAlive) | Err(Errno::EINTR) => (),
+                    Ok(_) | Err(Errno::ECHILD) => break,
+                    Err(error) => panic!("cannot reap envd supervisor: {}", error),
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "envd supervisor cleanup timed out"
+                );
+                thread::sleep(Duration::from_millis(5));
             }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut diagnostic = Vec::new();
+        let mut buffer = [0u8; 512];
+        loop {
+            match nix::unistd::read(&error_read, &mut buffer) {
+                Ok(0) => break,
+                Ok(count) => diagnostic.extend_from_slice(&buffer[..count]),
+                Err(Errno::EAGAIN | Errno::EINTR) => (),
+                Err(error) => panic!("cannot read envd exec failure: {}", error),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "envd held its saved workload stderr"
+            );
+            thread::sleep(Duration::from_millis(5));
         }
+        let diagnostic = String::from_utf8(diagnostic).unwrap();
+        assert!(
+            diagnostic.contains("execute envd"),
+            "exec failure was not reported: {}",
+            diagnostic
+        );
+        loop {
+            let children =
+                fs::read_to_string(format!("/proc/{supervisor}/task/{supervisor}/children"))
+                    .unwrap();
+            if children.trim().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "failed envd daemon was not reaped"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            waitpid(supervisor, Some(WaitPidFlag::WNOHANG)).unwrap(),
+            WaitStatus::StillAlive,
+            "supervisor must remain alive after daemon exec failure",
+        );
     }
 
     #[test]

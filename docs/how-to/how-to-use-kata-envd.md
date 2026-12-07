@@ -70,14 +70,22 @@ holding workload output pipes open after init exits, including with shared PID
 namespaces and passfd I/O. Envd logs are discarded. Exec processes do not start
 another envd.
 
-Kata does not supervise envd, wait for readiness, restart it, or configure host
-port forwarding. The caller must arrange connectivity and readiness checks.
+The image's entrypoint keeps its original PID, session, signal handling, and exit
+status; in a private PID namespace it remains PID 1. A separate envd-only child
+subreaper reaps orphaned descendants of envd, including after envd exits, without
+adopting unrelated workload children or forwarding workload signals. It stays
+alive until normal private PID namespace or cgroup teardown.
+
+Kata does not wait for envd readiness, restart it, or configure host port
+forwarding. The caller must arrange connectivity and readiness checks.
 Fork or exec errors are reported on container stderr and do not prevent the
 original init process from executing. Guest seccomp policies must permit the
-additional fork, `execveat`, and envd's subsequent system calls. A policy that
-kills the init process on fork can prevent the workload from starting. Agent
-policies must allow `io.katacontainers.config.runtime.experimental_envd` in the
-create request for an opted-in container.
+additional process creation (`clone`/`fork`), `prctl` for the child subreaper,
+signal masking and waiting (`rt_sigprocmask`, `rt_sigtimedwait`), child waits
+(`wait4`), `execveat`, and envd's subsequent system calls. A policy that kills
+the init process on fork can prevent the workload from starting. Agent policies
+must allow `io.katacontainers.config.runtime.experimental_envd` in the create
+request for an opted-in container.
 
 envd starts with `oom_score_adj` no greater than 100 so its commands can write 100
 without `CAP_SYS_RESOURCE`. Kata applies this adjustment before executing envd;

@@ -33,6 +33,7 @@ mod envd;
 pub mod mount;
 pub mod pipestream;
 pub mod process;
+mod reaper;
 #[cfg(feature = "seccomp")]
 pub mod seccomp;
 pub mod selinux;
